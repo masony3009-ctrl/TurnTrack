@@ -163,6 +163,75 @@ test("a wave of cancellations is treated as a bad read", () => {
   assert.equal(planIcalHouse([], jobs.slice(0, 3), HOUSE, TODAY).badRead, false);
 });
 
+// Calendar reads against scripted site answers. Each item in `answers` is a
+// status code, or an Error to throw (a timeout / unreachable host).
+function feedRig(answers) {
+  const props = new Map(), alerts = [], queue = [...answers];
+  gs.UrlFetchApp = {
+    fetch() {
+      const a = queue.shift();
+      if (a instanceof Error) throw a;
+      return { getResponseCode: () => a, getContentText: () => (a === 200 ? FEED : "<html>Too Many Requests</html>") };
+    },
+  };
+  gs.Utilities = { ...gs.Utilities, sleep() {} };
+  gs.PropertiesService = {
+    getScriptProperties: () => ({
+      getProperty: (k) => (props.has(k) ? props.get(k) : null),
+      setProperty: (k, v) => props.set(k, v),
+      deleteProperty: (k) => props.delete(k),
+    }),
+  };
+  gs.alertOwnerTelegram = (title, body) => { alerts.push(body); return true; };
+  return { props, alerts, left: () => queue.length };
+}
+const AJ = { name: "Rig House", short: "Rig", icalUrls: ["https://www.airbnb.com/calendar/ical/1.ics"] };
+
+test("a 429 is retried once, and a good second try reads the feed", () => {
+  const rig = feedRig([429, 200]);
+  assert.equal(gs.readHouseFeeds(AJ).length, 1);
+  assert.deepEqual(rig.alerts, []);
+});
+
+test("a site turning Google away doesn't alert until 12 hours without a good read", () => {
+  const rig = feedRig([429, 429, 429, 429, 503, 503]);
+  assert.equal(gs.readHouseFeeds(AJ), null);
+  assert.equal(gs.readHouseFeeds(AJ), null);
+  assert.deepEqual(rig.alerts, []);
+  rig.props.set("icalBusySince:Rig House", String(Date.now() - 13 * 3600000));
+  assert.equal(gs.readHouseFeeds(AJ), null);
+  assert.equal(rig.alerts.length, 1);
+  assert.match(rig.alerts[0], /Airbnb has been turning the calendar check away for 13 hours \(it answered 503\)/);
+  assert.doesNotMatch(rig.alerts[0], /reset/);
+});
+
+test("a timeout counts as busy, not as a bad link", () => {
+  const rig = feedRig([new Error("Timeout"), new Error("Timeout")]);
+  assert.equal(gs.readHouseFeeds(AJ), null);
+  assert.deepEqual(rig.alerts, []);
+  assert.ok(rig.props.has("icalBusySince:Rig House"));
+});
+
+test("a dead link (404) alerts right away and isn't retried", () => {
+  const rig = feedRig([404, 200]);
+  assert.equal(gs.readHouseFeeds(AJ), null);
+  assert.equal(rig.left(), 1);
+  assert.match(rig.alerts[0], /Airbnb calendar link answered 404\. The host may have reset it/);
+});
+
+test("a good read clears the busy streak and the feeds rest for an hour", () => {
+  const rig = feedRig([]);
+  rig.props.set("icalBusySince:Rig House", "1");
+  rig.props.set("icalAlertAt:Rig House", "1");
+  assert.equal(gs.icalReadRecently(AJ), false);
+  gs.clearIcalProblem(AJ);
+  assert.equal(rig.props.has("icalBusySince:Rig House"), false);
+  assert.equal(rig.props.has("icalAlertAt:Rig House"), false);
+  assert.equal(gs.icalReadRecently(AJ), true);
+  rig.props.set("icalOkAt:Rig House", String(Date.now() - 61 * 60000));
+  assert.equal(gs.icalReadRecently(AJ), false);
+});
+
 test("the notification lists moves and returns, soonest first", () => {
   const d = buildDigest({ properties: [{ name: HOUSE.name, short: "Client" }] }, "Airbnb", {
     created: [{ dateKey: "2026-11-05", property: HOUSE.name, jobId: "n" }],

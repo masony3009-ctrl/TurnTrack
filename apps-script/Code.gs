@@ -596,6 +596,15 @@ function cancelJob(job) {
 var ICAL_SOURCE = "airbnb-ical";
 var ICAL_JOB_TYPE = "Airbnb Turnover";
 var ICAL_ALERT_HOURS = 24;
+// After a good read a house's feeds are left alone this long. Bookings come
+// in days ahead, so hourly is plenty, and it asks Airbnb and Vrbo 4x less.
+var ICAL_REFRESH_MINUTES = 60;
+// Airbnb refuses Google's servers now and then (429 "too many requests"),
+// and any site can have a 5xx or a timeout. None of that means the link is
+// bad - the same link answers fine from anywhere else - so it is only
+// reported once a house has gone this long without a single good read.
+var ICAL_BUSY_ALERT_HOURS = 12;
+var ICAL_RETRY_WAIT_MS = 3000;
 
 // "link1 link2" or one per line -> ["link1", "link2"]. A host listed on both
 // Airbnb and Vrbo gives us one export link from each.
@@ -624,26 +633,54 @@ function mergeStays(feeds) {
   return out;
 }
 
+// 429 or a 5xx: the site is busy or limiting Google's servers, not a bad link.
+function icalBusyCode(code) {
+  return code === 429 || code >= 500;
+}
+
+// One calendar link, tried twice when the site is busy (Google may send the
+// second try from a different server). Returns { body } on success, or
+// { busy, why } - busy means try again later, not busy means the link is bad.
+function fetchFeed(url) {
+  var last = null;
+  for (var attempt = 0; attempt < 2; attempt++) {
+    if (attempt) Utilities.sleep(ICAL_RETRY_WAIT_MS);
+    var res;
+    try {
+      res = UrlFetchApp.fetch(url, { muteHttpExceptions: true, followRedirects: true });
+    } catch (e) {
+      last = { busy: true, why: "couldn't be reached: " + String(e).slice(0, 120) };
+      continue;
+    }
+    var code = res.getResponseCode(), body = res.getContentText();
+    if (code === 200 && body.indexOf("BEGIN:VCALENDAR") !== -1) return { body: body };
+    last = { busy: icalBusyCode(code), why: "answered " + code };
+    if (!last.busy) return last;
+  }
+  return last;
+}
+
 // Reads every link for a house. Any link that fails means the whole house is
 // skipped this run (null), since a missing feed would look like cancellations.
 function readHouseFeeds(house) {
   var feeds = [];
   for (var i = 0; i < house.icalUrls.length; i++) {
-    var url = house.icalUrls[i], site = icalSite(url), res;
-    try {
-      res = UrlFetchApp.fetch(url, { muteHttpExceptions: true, followRedirects: true });
-    } catch (e) {
-      icalProblem(house, "Couldn't reach the " + site + " calendar link (" + String(e).slice(0, 120) + ").");
-      return null;
+    var site = icalSite(house.icalUrls[i]), got = fetchFeed(house.icalUrls[i]);
+    if (got.body) {
+      feeds.push(parseIcal(got.body));
+      continue;
     }
-    var body = res.getContentText();
-    if (res.getResponseCode() !== 200 || body.indexOf("BEGIN:VCALENDAR") === -1) {
-      icalProblem(house, "The " + site + " calendar link answered " + res.getResponseCode() + ". The host may have reset it - ask them for the new export link.");
-      return null;
-    }
-    feeds.push(parseIcal(body));
+    if (got.busy) icalBusy(house, site, got.why);
+    else icalProblem(house, "The " + site + " calendar link " + got.why + ". The host may have reset it - ask them for the new export link.");
+    return null;
   }
   return feeds;
+}
+
+// True while the last good read of this house is under ICAL_REFRESH_MINUTES old.
+function icalReadRecently(house) {
+  var okAt = Number(PropertiesService.getScriptProperties().getProperty("icalOkAt:" + house.name) || 0);
+  return Date.now() - okAt < ICAL_REFRESH_MINUTES * 60 * 1000;
 }
 
 function scanIcalFeeds(ctx) {
@@ -651,6 +688,7 @@ function scanIcalFeeds(ctx) {
   var today = todayKey();
   ctx.properties.forEach(function (house) {
     if (!house.icalUrls || !house.icalUrls.length) return;
+    if (icalReadRecently(house)) return;
     var feeds = readHouseFeeds(house);
     if (!feeds) return;
     var plan = planIcalHouse(mergeStays(feeds), ctx.jobs, house, today);
@@ -844,10 +882,30 @@ function icalProblem(house, message) {
   }
 }
 
+// A busy site is only logged until the house has gone ICAL_BUSY_ALERT_HOURS
+// without a good read; after that the owner hears once a day.
+function icalBusy(house, site, why) {
+  Logger.log("ical busy at " + house.name + ": " + site + " " + why);
+  var props = PropertiesService.getScriptProperties();
+  var key = "icalBusySince:" + house.name;
+  var since = Number(props.getProperty(key) || 0);
+  if (!since) {
+    props.setProperty(key, String(Date.now()));
+    return;
+  }
+  var hours = Math.floor((Date.now() - since) / 3600000);
+  if (hours < ICAL_BUSY_ALERT_HOURS) return;
+  icalProblem(house, site + " has been turning the calendar check away for " + hours + " hours (it " + why + "). " +
+    "The link itself is probably fine and this usually clears up on its own, but new bookings won't show up until it does.");
+}
+
+// A good read: clears any alert and busy streak, and starts the refresh wait.
 function clearIcalProblem(house) {
   var props = PropertiesService.getScriptProperties();
-  var key = "icalAlertAt:" + house.name;
-  if (props.getProperty(key)) props.deleteProperty(key);
+  ["icalAlertAt:", "icalBusySince:"].forEach(function (prefix) {
+    if (props.getProperty(prefix + house.name)) props.deleteProperty(prefix + house.name);
+  });
+  props.setProperty("icalOkAt:" + house.name, String(Date.now()));
 }
 
 // ---- Airbnb and Vrbo emails a host forwards ---------------------------------
